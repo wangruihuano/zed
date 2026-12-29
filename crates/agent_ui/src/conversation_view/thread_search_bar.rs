@@ -385,7 +385,7 @@ impl ThreadSearchBar {
                         });
                     }
                     if let AgentThreadEntry::ToolCall(tool_call) = entry
-                        && entry_view_state.is_tool_call_content_visible(tool_call)
+                        && entry_view_state.is_tool_call_content_visible(tool_call, cx)
                     {
                         for content in tool_call.content() {
                             if let ToolCallContent::DiffPatch { render, .. } = content {
@@ -1006,7 +1006,7 @@ fn collect_markdowns(
         }
         AgentThreadEntry::ToolCall(tool_call) => {
             out.push(tool_call.label.clone());
-            if entry_view_state.is_tool_call_content_visible(tool_call) {
+            if entry_view_state.is_tool_call_content_visible(tool_call, cx) {
                 out.extend(
                     tool_call
                         .content()

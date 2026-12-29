@@ -14430,7 +14430,8 @@ pub(crate) mod tests {
                         .read(cx)
                         .tool_call(&tool_call_id)
                         .expect("tool exists")
-                        .1
+                        .1,
+                    cx
                 )
             );
             state
@@ -14541,7 +14542,8 @@ pub(crate) mod tests {
                         .read(cx)
                         .tool_call(&tool_call_id)
                         .expect("tool exists")
-                        .1
+                        .1,
+                    cx
                 )
             );
             assert!(

@@ -97,6 +97,33 @@ pub enum ThinkingBlockDisplay {
     AlwaysCollapsed,
 }
 
+/// How completed tool calls should be displayed by default in the agent panel.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallDisplay {
+    /// Hide completed tool calls; running, failed, and confirmation-required
+    /// tool calls remain visible.
+    Hidden,
+    /// Show a compact one-line summary for each tool call.
+    #[default]
+    Summary,
+    /// Always show tool call contents expanded.
+    Expanded,
+}
+
 /// Threshold at which agent auto-compaction runs. See
 /// [`AutoCompactSettingsContent::threshold`] for the accepted formats.
 ///
@@ -353,6 +380,15 @@ pub struct AgentSettingsContent {
     ///
     /// Default: true
     pub expand_terminal_card: Option<bool>,
+    /// How tool calls should be displayed by default in the agent panel.
+    ///
+    /// Default: summary
+    pub tool_call_display: Option<ToolCallDisplay>,
+    /// Whether completed turns fold their thinking, intermediate messages, and
+    /// tool calls behind a single process disclosure in the agent panel.
+    ///
+    /// Default: true
+    pub fold_turn_process: Option<bool>,
     /// Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
     /// The command is sent to the shell as if typed, so it is interpreted by your
     /// configured shell (including on Windows and remote/WSL projects).
