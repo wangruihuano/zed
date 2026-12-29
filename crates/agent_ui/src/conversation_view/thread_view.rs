@@ -44,7 +44,7 @@ use language_model::{
 };
 use notifications::status_toast::StatusToast;
 use project::ResolvedPath;
-use settings::update_settings_file_with_completion;
+use settings::{ToolCallDisplay, update_settings_file_with_completion};
 use ui::{
     ButtonLike, CalloutBorderPosition, Checkbox, Indicator, SpinnerLabel, SpinnerVariant,
     SplitButton, SplitButtonStyle, Tab, ToggleState,
@@ -776,6 +776,7 @@ pub struct ThreadView {
     pub editing_message: Option<usize>,
     pub message_queue: MessageQueue,
     pub turn_fields: TurnFields,
+    turn_durations: HashMap<usize, Duration>,
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
     pub is_loading_contents: bool,
     pub new_server_version_available: Option<SharedString>,
@@ -891,6 +892,23 @@ impl ToolCallLayout {
             ToolCallLayout::Embedded => "embedded",
             ToolCallLayout::Floating => "floating",
         }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct TurnProcessGroup {
+    start_ix: usize,
+    answer_ix: usize,
+    user_message_ix: usize,
+    tool_call_count: usize,
+    thought_count: usize,
+    message_count: usize,
+    answer_thought_count: usize,
+}
+
+impl TurnProcessGroup {
+    fn step_count(self) -> usize {
+        self.tool_call_count + self.thought_count + self.message_count
     }
 }
 
@@ -1060,12 +1078,29 @@ impl ThreadView {
         subscriptions.push(cx.observe(&thread, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe(&conversation, |_, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe(&thread, |this, _, event, cx| {
-            if matches!(
+            let mut remeasure_all = matches!(
                 event,
                 AcpThreadEvent::ToolAuthorizationRequested(_)
                     | AcpThreadEvent::ToolAuthorizationReceived(_)
-            ) {
-                // Request-owned controls change row height without changing the tool snapshot.
+                    | AcpThreadEvent::Stopped { .. }
+                    | AcpThreadEvent::StatusChanged
+                    | AcpThreadEvent::EntriesRemoved(_)
+            );
+            if matches!(event, AcpThreadEvent::NewEntry)
+                && matches!(
+                    this.thread.read(cx).entries().last(),
+                    Some(AgentThreadEntry::UserMessage(_))
+                )
+            {
+                remeasure_all = true;
+            }
+
+            if matches!(event, AcpThreadEvent::EntriesRemoved(_)) {
+                this.turn_durations.clear();
+            }
+            if remeasure_all {
+                // These events can change whether a completed turn's process is folded,
+                // so the measured heights for its entries may change.
                 this.list_state
                     .remeasure_items(0..this.list_state.item_count());
                 cx.notify();
@@ -1387,6 +1422,7 @@ impl ThreadView {
             editing_message: None,
             message_queue: MessageQueue::default(),
             turn_fields: TurnFields::default(),
+            turn_durations: HashMap::default(),
             discarded_partial_edits: HashSet::default(),
             is_loading_contents: false,
             new_server_version_available: None,
@@ -1677,14 +1713,18 @@ impl ThreadView {
     ) {
         match &event.view_event {
             ViewEvent::NewDiff(tool_call_id) => {
-                if AgentSettings::get_global(cx).expand_edit_card {
+                if AgentSettings::get_global(cx).tool_call_display == ToolCallDisplay::Expanded
+                    || AgentSettings::get_global(cx).expand_edit_card
+                {
                     self.entry_view_state.update(cx, |state, _cx| {
                         state.expand_tool_call(tool_call_id.clone());
                     });
                 }
             }
             ViewEvent::NewTerminal(tool_call_id) => {
-                if AgentSettings::get_global(cx).expand_terminal_card {
+                if AgentSettings::get_global(cx).tool_call_display == ToolCallDisplay::Expanded
+                    || AgentSettings::get_global(cx).expand_terminal_card
+                {
                     self.entry_view_state.update(cx, |state, _cx| {
                         state.expand_tool_call(tool_call_id.clone());
                     });
@@ -1816,29 +1856,49 @@ impl ThreadView {
         generation
     }
 
-    pub fn stop_turn(&mut self, generation: usize, _cx: &mut Context<Self>) {
+    pub fn stop_turn(&mut self, generation: usize, cx: &mut Context<Self>) {
         if self.turn_fields.turn_generation != generation {
             return;
         }
-        self.turn_fields.last_turn_duration = self
+        let duration = self
             .turn_fields
             .turn_started_at
             .take()
             .map(|started| started.elapsed());
+        self.turn_fields.last_turn_duration = duration;
+        if let Some(duration) = duration {
+            let user_message_ix = {
+                let entries = self.thread.read(cx).entries();
+                entries
+                    .iter()
+                    .rposition(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+            };
+            if let Some(user_message_ix) = user_message_ix {
+                self.turn_durations.insert(user_message_ix, duration);
+            }
+        }
         self.turn_fields.last_turn_tokens = self.turn_fields.turn_tokens.take();
         self.turn_fields._turn_timer_task = None;
     }
 
     pub(crate) fn sync_reported_activity(&mut self, cx: &mut Context<Self>) {
-        let thread = self.thread.read(cx);
-        if !thread.uses_reported_activity() {
-            return;
-        }
-        let activity = thread.foreground_activity();
-        let activity_generation = thread.activity_generation();
-        let started_at = thread.activity_started_at();
-        let duration = thread.activity_duration();
-        let output_tokens = thread.reported_activity_output_tokens();
+        let (activity, activity_generation, started_at, duration, output_tokens, user_message_ix) = {
+            let thread = self.thread.read(cx);
+            if !thread.uses_reported_activity() {
+                return;
+            }
+            (
+                thread.foreground_activity(),
+                thread.activity_generation(),
+                thread.activity_started_at(),
+                thread.activity_duration(),
+                thread.reported_activity_output_tokens(),
+                thread
+                    .entries()
+                    .iter()
+                    .rposition(|entry| matches!(entry, AgentThreadEntry::UserMessage(_))),
+            )
+        };
 
         match activity {
             ForegroundActivity::Unconfirmed => {
@@ -1866,6 +1926,12 @@ impl ThreadView {
                     self.turn_fields.last_turn_tokens = Some(output_tokens);
                 }
             }
+        }
+        if matches!(activity, ForegroundActivity::Idle)
+            && let Some(duration) = duration
+            && let Some(user_message_ix) = user_message_ix
+        {
+            self.turn_durations.insert(user_message_ix, duration);
         }
         cx.notify();
     }
@@ -5518,6 +5584,29 @@ impl ThreadView {
         cx.notify();
     }
 
+    pub(super) fn toggle_turn_process_expansion(
+        &mut self,
+        start_ix: usize,
+        answer_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let will_expand = !self
+            .entry_view_state
+            .read(cx)
+            .is_turn_process_expanded(start_ix);
+        if will_expand && self.list_state.is_following_tail() {
+            self.list_state.pause_following_tail();
+        }
+
+        self.entry_view_state.update(cx, |state, _cx| {
+            state.toggle_turn_process_expansion(start_ix);
+        });
+        self.list_state.remeasure_items(start_ix..answer_ix + 1);
+        self.refresh_thread_search(window, cx);
+        cx.notify();
+    }
+
     fn render_edits_summary(
         &self,
         changed_buffers: &[(Entity<Buffer>, Entity<BufferDiff>)],
@@ -7812,6 +7901,270 @@ impl ThreadView {
         .flex_grow_1()
     }
 
+    fn is_tool_call_hidden(&self, tool_call: &ToolCall, cx: &Context<Self>) -> bool {
+        if AgentSettings::get_global(cx).tool_call_display != ToolCallDisplay::Hidden {
+            return false;
+        }
+
+        if tool_call.authorization_id().is_some()
+            || matches!(
+                tool_call.status(),
+                ToolCallStatus::Pending
+                    | ToolCallStatus::InProgress
+                    | ToolCallStatus::WaitingForConfirmation
+                    | ToolCallStatus::Paused
+                    | ToolCallStatus::Failed
+                    | ToolCallStatus::Rejected
+            )
+        {
+            return false;
+        }
+
+        self.render_generic_tool_permissions(&self.session_id, tool_call, cx)
+            .is_none()
+    }
+
+    fn turn_process_group(&self, entry_ix: usize, cx: &Context<Self>) -> Option<TurnProcessGroup> {
+        if !AgentSettings::get_global(cx).fold_turn_process {
+            return None;
+        }
+
+        let thread = self.thread.read(cx);
+        let entries = thread.entries();
+        if !matches!(
+            entries.get(entry_ix)?,
+            AgentThreadEntry::AssistantMessage(_) | AgentThreadEntry::ToolCall(_)
+        ) {
+            return None;
+        }
+
+        let user_message_ix = entries[..entry_ix]
+            .iter()
+            .rposition(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))?;
+        let turn_start = user_message_ix + 1;
+        let turn_end = entries[entry_ix..]
+            .iter()
+            .position(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+            .map(|ix| entry_ix + ix)
+            .unwrap_or(entries.len());
+
+        let is_turn_closed =
+            turn_end < entries.len() || matches!(thread.status(), ThreadStatus::Idle);
+        if !is_turn_closed {
+            return None;
+        }
+
+        let answer_ix = (turn_start..turn_end).rev().find(|&ix| {
+            matches!(
+                &entries[ix],
+                AgentThreadEntry::AssistantMessage(message)
+                    if message.chunks.iter().any(|chunk| matches!(
+                        chunk,
+                        AssistantMessageChunk::Message { block, .. }
+                            if block.visible_content(cx)
+                    ))
+            )
+        })?;
+
+        let answer_thought_count = match &entries[answer_ix] {
+            AgentThreadEntry::AssistantMessage(message) => message
+                .chunks
+                .iter()
+                .filter(|chunk| matches!(chunk, AssistantMessageChunk::Thought { .. }))
+                .count(),
+            _ => 0,
+        };
+
+        let mut start_ix = None;
+        let mut entry_is_process_member = false;
+        let mut tool_call_count = 0;
+        let mut thought_count = answer_thought_count;
+        let mut message_count = 0;
+
+        for (ix, entry) in entries.iter().enumerate().take(answer_ix).skip(turn_start) {
+            match entry {
+                AgentThreadEntry::ToolCall(tool_call) => {
+                    if matches!(
+                        tool_call.status(),
+                        ToolCallStatus::Pending
+                            | ToolCallStatus::InProgress
+                            | ToolCallStatus::WaitingForConfirmation
+                            | ToolCallStatus::Paused
+                    ) || tool_call.authorization_id().is_some()
+                    {
+                        return None;
+                    }
+                    start_ix.get_or_insert(ix);
+                    tool_call_count += 1;
+                    if ix == entry_ix {
+                        entry_is_process_member = true;
+                    }
+                }
+                AgentThreadEntry::AssistantMessage(message) => {
+                    let mut has_process_content = false;
+                    for chunk in &message.chunks {
+                        match chunk {
+                            AssistantMessageChunk::Thought { .. } => {
+                                thought_count += 1;
+                                has_process_content = true;
+                            }
+                            AssistantMessageChunk::Message { block, .. }
+                                if block.visible_content(cx) =>
+                            {
+                                message_count += 1;
+                                has_process_content = true;
+                            }
+                            AssistantMessageChunk::Message { .. } => {}
+                        }
+                    }
+                    if has_process_content {
+                        start_ix.get_or_insert(ix);
+                        if ix == entry_ix {
+                            entry_is_process_member = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if answer_thought_count > 0 {
+            start_ix.get_or_insert(answer_ix);
+            if entry_ix == answer_ix {
+                entry_is_process_member = true;
+            }
+        }
+
+        if !entry_is_process_member {
+            return None;
+        }
+
+        Some(TurnProcessGroup {
+            start_ix: start_ix?,
+            answer_ix,
+            user_message_ix,
+            tool_call_count,
+            thought_count,
+            message_count,
+            answer_thought_count,
+        })
+    }
+
+    fn render_turn_process_header(
+        &self,
+        group: TurnProcessGroup,
+        expanded: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let step_count = group.step_count();
+        let duration = self.turn_durations.get(&group.user_message_ix).copied();
+        let label = if let Some(duration) = duration {
+            format!("Worked for {}", duration_alt_display(duration))
+        } else if step_count == 1 {
+            "Worked · 1 step".to_string()
+        } else {
+            format!("Worked · {step_count} steps")
+        };
+
+        let mut breakdown = Vec::new();
+        if group.tool_call_count > 0 {
+            breakdown.push(format!(
+                "{} {}",
+                group.tool_call_count,
+                if group.tool_call_count == 1 {
+                    "tool call"
+                } else {
+                    "tool calls"
+                }
+            ));
+        }
+        if group.thought_count > 0 {
+            breakdown.push(format!(
+                "{} {}",
+                group.thought_count,
+                if group.thought_count == 1 {
+                    "thought"
+                } else {
+                    "thoughts"
+                }
+            ));
+        }
+        if group.message_count > 0 {
+            breakdown.push(format!(
+                "{} {}",
+                group.message_count,
+                if group.message_count == 1 {
+                    "message"
+                } else {
+                    "messages"
+                }
+            ));
+        }
+        let breakdown = if breakdown.is_empty() {
+            "Process".to_string()
+        } else {
+            breakdown.join(" · ")
+        };
+        let action = if expanded {
+            "Click to collapse"
+        } else {
+            "Click to expand"
+        };
+        let tooltip = if let Some(duration) = duration {
+            format!(
+                "{breakdown} · {step_count} steps · {}. {action}.",
+                duration_alt_display(duration)
+            )
+        } else {
+            format!("{breakdown} · {step_count} steps. {action}.")
+        };
+        let chevron = if expanded {
+            IconName::ChevronUp
+        } else {
+            IconName::ChevronDown
+        };
+        let start_ix = group.start_ix;
+        let answer_ix = group.answer_ix;
+
+        h_flex()
+            .id(("turn-process-header", start_ix))
+            .w_full()
+            .px_5()
+            .py_1()
+            .justify_between()
+            .gap_1p5()
+            .cursor(CursorStyle::PointingHand)
+            .rounded_sm()
+            .hover(|style| style.bg(cx.theme().colors().element_hover.opacity(0.4)))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::ToolThink)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(label)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                Icon::new(chevron)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                this.toggle_turn_process_expansion(start_ix, answer_ix, window, cx);
+            }))
+            .into_any_element()
+    }
+
     fn render_entry(
         &self,
         entry_ix: usize,
@@ -7820,6 +8173,26 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let turn_process = self.turn_process_group(entry_ix, cx);
+        let turn_process_expanded = turn_process.is_some_and(|group| {
+            self.entry_view_state
+                .read(cx)
+                .is_turn_process_expanded(group.start_ix)
+        });
+        let hide_answer_thoughts = turn_process.is_some_and(|group| {
+            group.answer_ix == entry_ix && !turn_process_expanded && group.answer_thought_count > 0
+        });
+        if let Some(group) = turn_process
+            && entry_ix < group.answer_ix
+            && !turn_process_expanded
+        {
+            if group.start_ix == entry_ix {
+                return self.render_turn_process_header(group, false, cx);
+            } else {
+                return Empty.into_any();
+            }
+        }
+
         let is_thread_bottom = entry_ix + 1 == total_entries;
         let is_indented = entry.is_indented();
         let is_first_indented = is_indented
@@ -8031,6 +8404,9 @@ impl ThreadView {
                                 })
                             }
                             AssistantMessageChunk::Thought { block, .. } => {
+                                if hide_answer_thoughts {
+                                    return None;
+                                }
                                 let this_is_blank = !block.visible_content(cx);
                                 is_blank = is_blank && this_is_blank;
                                 (!this_is_blank).then(|| {
@@ -8096,6 +8472,10 @@ impl ThreadView {
                     }
                 }
 
+                if self.is_tool_call_hidden(tool_call, cx) {
+                    return Empty.into_any();
+                }
+
                 let tool_call = self.render_any_tool_call(
                     self.thread.read(cx).session_id(),
                     entry_ix,
@@ -8158,6 +8538,18 @@ impl ThreadView {
                     session_message.into_any()
                 }
             }
+        };
+
+        let primary = if let Some(group) = turn_process
+            && group.start_ix == entry_ix
+        {
+            v_flex()
+                .w_full()
+                .child(self.render_turn_process_header(group, turn_process_expanded, cx))
+                .child(primary)
+                .into_any_element()
+        } else {
+            primary
         };
 
         let is_subagent_output = self.is_subagent()
@@ -9667,6 +10059,31 @@ impl ThreadView {
         })
     }
 
+    fn collapsible_command_text(command: &Entity<Markdown>, cx: &App) -> String {
+        let command_source = command.read(cx).source();
+        command_source
+            .strip_prefix("```\n")
+            .and_then(|s| s.strip_suffix("\n```"))
+            .unwrap_or(&command_source)
+            .to_string()
+    }
+
+    fn render_command_summary(&self, command: &Entity<Markdown>, cx: &Context<Self>) -> Div {
+        let command_text = Self::collapsible_command_text(command, cx);
+        let summary = command_text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("Run command");
+        div().px_1p5().pb_1().child(
+            Label::new(SharedString::from(summary.to_string()))
+                .buffer_font(cx)
+                .size(LabelSize::XSmall)
+                .color(Color::Muted)
+                .truncate(),
+        )
+    }
+
     fn render_collapsible_command(
         &self,
         group: SharedString,
@@ -9675,14 +10092,7 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        // The label's markdown source is a fenced code block (```\n...\n```);
-        // strip the fences so the copy button yields just the command text.
-        let command_source = command.read(cx).source();
-        let command_text = command_source
-            .strip_prefix("```\n")
-            .and_then(|s| s.strip_suffix("\n```"))
-            .unwrap_or(&command_source)
-            .to_string();
+        let command_text = Self::collapsible_command_text(&command, cx);
 
         let mut style =
             MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_agent_buffer_font(cx);
@@ -9795,18 +10205,29 @@ impl ThreadView {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "current directory".to_string());
 
-        let command_element = self.render_collapsible_command(
-            header_group.clone(),
-            false,
-            tool_call.label.clone(),
-            window,
-            cx,
-        );
-
-        let is_expanded = self
-            .entry_view_state
-            .read(cx)
-            .is_tool_call_expanded(&tool_call.id);
+        let tool_call_display = AgentSettings::get_global(cx).tool_call_display;
+        let is_expanded = tool_call_display == ToolCallDisplay::Expanded
+            || self
+                .entry_view_state
+                .read(cx)
+                .is_tool_call_expanded(&tool_call.id);
+        let compact_command = !is_expanded
+            && !needs_confirmation
+            && matches!(
+                tool_call_display,
+                ToolCallDisplay::Summary | ToolCallDisplay::Hidden
+            );
+        let command_element = if compact_command {
+            self.render_command_summary(&tool_call.label, cx)
+        } else {
+            self.render_collapsible_command(
+                header_group.clone(),
+                false,
+                tool_call.label.clone(),
+                window,
+                cx,
+            )
+        };
 
         let truncated_tooltip = truncated_output.then(|| {
             if let Some(output) = output {
@@ -10126,6 +10547,7 @@ impl ThreadView {
     ) -> Div {
         let has_location = tool_call.locations.len() == 1;
         let card_header_id = SharedString::from(format!("inner-tool-call-header-{entry_ix}"));
+        let tool_call_display = AgentSettings::get_global(cx).tool_call_display;
 
         let failed_or_canceled = match tool_call.status() {
             ToolCallStatus::Rejected | ToolCallStatus::Canceled | ToolCallStatus::Failed => true,
@@ -10180,7 +10602,7 @@ impl ThreadView {
         let is_open = self
             .entry_view_state
             .read(cx)
-            .is_tool_call_content_visible(tool_call)
+            .is_tool_call_content_visible(tool_call, cx)
             || generic_permissions.is_some();
 
         let input_output_header = |label: SharedString| {
@@ -10421,7 +10843,15 @@ impl ThreadView {
         let body = v_flex()
             .map(|this| {
                 if is_terminal_tool {
-                    this.child(
+                    let compact_command = !is_open
+                        && !needs_confirmation
+                        && matches!(
+                            tool_call_display,
+                            ToolCallDisplay::Summary | ToolCallDisplay::Hidden
+                        );
+                    let command = if compact_command {
+                        self.render_command_summary(&tool_call.label, cx)
+                    } else {
                         self.render_collapsible_command(
                             card_header_id.clone(),
                             true,
@@ -10429,8 +10859,8 @@ impl ThreadView {
                             window,
                             cx,
                         )
-                        .bg(self.tool_card_header_bg(cx)),
-                    )
+                    };
+                    this.child(command.bg(self.tool_card_header_bg(cx)))
                 } else {
                     this.child(
                         h_flex()

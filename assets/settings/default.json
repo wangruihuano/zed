@@ -1403,6 +1403,17 @@
     //
     // Default: true
     "expand_terminal_card": true,
+    // How tool calls should be displayed by default in the agent panel.
+    // "hidden" hides completed tool calls, "summary" shows one compact line
+    // (click to expand), and "expanded" always shows tool call contents.
+    //
+    // Default: summary
+    "tool_call_display": "summary",
+    // Whether completed turns fold their thinking, intermediate messages, and tool calls
+    // behind a single process disclosure in the agent panel.
+    //
+    // Default: true
+    "fold_turn_process": true,
     // Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
     // The command is sent to the shell as if typed, so it is interpreted by your
     // configured shell (including on Windows and remote/WSL projects).

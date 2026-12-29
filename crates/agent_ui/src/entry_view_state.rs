@@ -17,7 +17,7 @@ use language::language_settings::SoftWrap;
 use multi_buffer::MultiBuffer;
 use project::{AgentId, Project, project_settings::DiagnosticSeverity};
 use rope::Point;
-use settings::{Settings as _, ThinkingBlockDisplay};
+use settings::{Settings as _, ThinkingBlockDisplay, ToolCallDisplay};
 use terminal_view::TerminalView;
 use theme_settings::ThemeSettings;
 use ui::{Context, TextSize};
@@ -64,6 +64,7 @@ pub struct EntryViewState {
     auto_expanded_thinking_block: Option<(usize, usize)>,
     user_toggled_thinking_blocks: HashSet<(usize, usize)>,
     expanded_compactions: HashSet<usize>,
+    expanded_turn_processes: HashSet<usize>,
     expanded_tool_calls: HashSet<acp_v2::ToolCallId>,
     /// Subagent cards shown for an ACP parent's outgoing session messages.
     expanded_session_message_cards: HashSet<acp_v2::MessageId>,
@@ -88,6 +89,7 @@ impl EntryViewState {
             auto_expanded_thinking_block: None,
             user_toggled_thinking_blocks: HashSet::default(),
             expanded_compactions: HashSet::default(),
+            expanded_turn_processes: HashSet::default(),
             expanded_tool_calls: HashSet::default(),
             expanded_session_message_cards: HashSet::default(),
         }
@@ -97,8 +99,10 @@ impl EntryViewState {
         self.expanded_tool_calls.contains(tool_call_id)
     }
 
-    pub(crate) fn is_tool_call_content_visible(&self, tool_call: &ToolCall) -> bool {
-        self.is_tool_call_expanded(&tool_call.id) || tool_call.authorization_id().is_some()
+    pub(crate) fn is_tool_call_content_visible(&self, tool_call: &ToolCall, cx: &App) -> bool {
+        AgentSettings::get_global(cx).tool_call_display == ToolCallDisplay::Expanded
+            || self.is_tool_call_expanded(&tool_call.id)
+            || tool_call.authorization_id().is_some()
     }
 
     pub(crate) fn expand_tool_call(&mut self, tool_call_id: acp_v2::ToolCallId) {
@@ -128,6 +132,16 @@ impl EntryViewState {
 
     pub(crate) fn is_compaction_expanded(&self, entry_ix: usize) -> bool {
         self.expanded_compactions.contains(&entry_ix)
+    }
+
+    pub(crate) fn is_turn_process_expanded(&self, start_ix: usize) -> bool {
+        self.expanded_turn_processes.contains(&start_ix)
+    }
+
+    pub(crate) fn toggle_turn_process_expansion(&mut self, start_ix: usize) {
+        if !self.expanded_turn_processes.remove(&start_ix) {
+            self.expanded_turn_processes.insert(start_ix);
+        }
     }
 
     pub(crate) fn collapse_compaction(&mut self, entry_ix: usize) {
@@ -383,7 +397,7 @@ impl EntryViewState {
             AgentThreadEntry::ToolCall(tool_call) => {
                 let id = tool_call.id.clone();
                 let materialize_content =
-                    materialize_tool_calls || self.is_tool_call_content_visible(tool_call);
+                    materialize_tool_calls || self.is_tool_call_content_visible(tool_call, cx);
                 let terminals = tool_call.terminals().cloned().collect::<Vec<_>>();
                 let diffs = tool_call.diffs().cloned().collect::<Vec<_>>();
                 let patch_hunk_buffers = tool_call
@@ -615,6 +629,11 @@ impl EntryViewState {
 
         self.expanded_compactions = self
             .expanded_compactions
+            .iter()
+            .filter_map(|&entry_ix| reindex_after_removal(entry_ix, &range))
+            .collect();
+        self.expanded_turn_processes = self
+            .expanded_turn_processes
             .iter()
             .filter_map(|&entry_ix| reindex_after_removal(entry_ix, &range))
             .collect();
