@@ -44,7 +44,7 @@ use language_model::{
 };
 use notifications::status_toast::StatusToast;
 use project::ResolvedPath;
-use settings::{ToolCallDisplay, update_settings_file_with_completion};
+use settings::{ThinkingBlockDisplay, ToolCallDisplay, update_settings_file_with_completion};
 use ui::{
     ButtonLike, CalloutBorderPosition, Checkbox, Indicator, SpinnerLabel, SpinnerVariant,
     SplitButton, SplitButtonStyle, Tab, ToggleState,
@@ -949,6 +949,91 @@ fn compact_turn_navigation_preview(text: &str, max_chars: usize) -> String {
     truncated
 }
 
+#[derive(Debug)]
+struct LiveTurnThinkingGroup {
+    user_message_ix: usize,
+    turn_end_ix: usize,
+    first_entry_ix: usize,
+    thought_blocks: Vec<(usize, usize)>,
+    expanded: bool,
+}
+
+#[derive(Debug)]
+struct LiveTurnToolProcess {
+    user_message_ix: usize,
+    turn_end_ix: usize,
+    first_tool_ix: usize,
+    tool_call_indices: Vec<usize>,
+    tool_call_ids: Vec<acp_v2::ToolCallId>,
+    selected_index: usize,
+    show_all: bool,
+    manual_selection: bool,
+}
+
+impl LiveTurnToolProcess {
+    fn selected_tool_ix(&self) -> usize {
+        self.tool_call_indices[self.selected_index]
+    }
+}
+
+fn assistant_message_has_visible_thought(entry: &AgentThreadEntry, cx: &App) -> bool {
+    matches!(
+        entry,
+        AgentThreadEntry::AssistantMessage(message)
+            if message.chunks.iter().any(|chunk| matches!(
+                chunk,
+                AssistantMessageChunk::Thought { block, .. } if block.visible_content(cx)
+            ))
+    )
+}
+fn open_turn_bounds(
+    entries: &[AgentThreadEntry],
+    entry_ix: usize,
+    status: &ThreadStatus,
+) -> Option<(usize, usize)> {
+    let user_message_ix = entries[..entry_ix]
+        .iter()
+        .rposition(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))?;
+    let turn_end_ix = entries[user_message_ix + 1..]
+        .iter()
+        .position(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+        .map(|offset| user_message_ix + 1 + offset)
+        .unwrap_or(entries.len());
+    let is_turn_closed = turn_end_ix < entries.len() || matches!(status, ThreadStatus::Idle);
+    (!is_turn_closed).then_some((user_message_ix, turn_end_ix))
+}
+fn tool_call_has_visible_content(tool_call: &ToolCall, cx: &App) -> bool {
+    tool_call.content().iter().any(|content| match content {
+        ToolCallContent::ContentBlock { block, .. } => block.visible_content(cx),
+        ToolCallContent::Diff(_)
+        | ToolCallContent::LegacyDiff { .. }
+        | ToolCallContent::Terminal { .. } => true,
+        ToolCallContent::DiffPatch { render, .. } => {
+            !render.files.is_empty()
+                || render
+                    .fallback
+                    .as_ref()
+                    .is_some_and(|markdown| !markdown.read(cx).source().is_empty())
+        }
+        ToolCallContent::SessionReference(_) => true,
+        ToolCallContent::Text { markdown, .. } | ToolCallContent::Other { markdown, .. } => {
+            !markdown.read(cx).source().is_empty()
+        }
+    })
+}
+
+fn tool_call_is_pinned_in_live_view(tool_call: &ToolCall) -> bool {
+    tool_call.authorization_id().is_some()
+        || matches!(
+            tool_call.status(),
+            ToolCallStatus::Pending
+                | ToolCallStatus::WaitingForConfirmation
+                | ToolCallStatus::InProgress
+                | ToolCallStatus::Paused
+                | ToolCallStatus::Failed
+                | ToolCallStatus::Rejected
+        )
+}
 const TURN_NAVIGATION_FOLLOW_THRESHOLD: Pixels = px(24.);
 
 fn active_turn_navigation_user_ix(
@@ -1158,6 +1243,39 @@ impl ThreadView {
                 )
             {
                 remeasure_all = true;
+            }
+
+            let live_tool_changed = matches!(event, AcpThreadEvent::NewEntry)
+                && matches!(
+                    this.thread.read(cx).entries().last(),
+                    Some(AgentThreadEntry::ToolCall(_))
+                )
+                || matches!(
+                    event,
+                    AcpThreadEvent::EntryUpdated(index)
+                        if matches!(
+                            this.thread.read(cx).entries().get(*index),
+                            Some(AgentThreadEntry::ToolCall(_))
+                        )
+                );
+            if live_tool_changed {
+                this.remeasure_live_tool_call_turn(cx);
+            }
+
+            let live_thinking_changed = {
+                let entries = this.thread.read(cx).entries();
+                match event {
+                    AcpThreadEvent::NewEntry => entries
+                        .last()
+                        .is_some_and(|entry| assistant_message_has_visible_thought(entry, cx)),
+                    AcpThreadEvent::EntryUpdated(index) => entries
+                        .get(*index)
+                        .is_some_and(|entry| assistant_message_has_visible_thought(entry, cx)),
+                    _ => false,
+                }
+            };
+            if live_thinking_changed {
+                this.remeasure_live_thinking_turn(cx);
             }
 
             if matches!(event, AcpThreadEvent::EntriesRemoved(_)) {
@@ -8141,6 +8259,545 @@ impl ThreadView {
         )
     }
 
+    fn remeasure_live_tool_call_turn(&self, cx: &App) {
+        if !AgentSettings::get_global(cx).live_tool_call_carousel {
+            return;
+        }
+        let thread = self.thread.read(cx);
+        let entries = thread.entries();
+        if matches!(thread.status(), ThreadStatus::Idle) {
+            return;
+        }
+        let Some(user_message_ix) = entries
+            .iter()
+            .rposition(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+        else {
+            return;
+        };
+        if entries[user_message_ix + 1..]
+            .iter()
+            .any(|entry| matches!(entry, AgentThreadEntry::ToolCall(_)))
+        {
+            self.list_state
+                .remeasure_items(user_message_ix..entries.len());
+        }
+    }
+
+    fn live_turn_tool_process(
+        &self,
+        entry_ix: usize,
+        cx: &Context<Self>,
+    ) -> Option<LiveTurnToolProcess> {
+        if !AgentSettings::get_global(cx).live_tool_call_carousel {
+            return None;
+        }
+
+        let thread = self.thread.read(cx);
+        let entries = thread.entries();
+        let user_message_ix = entries[..entry_ix]
+            .iter()
+            .rposition(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))?;
+        let turn_end_ix = entries[user_message_ix + 1..]
+            .iter()
+            .position(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+            .map(|offset| user_message_ix + 1 + offset)
+            .unwrap_or(entries.len());
+        let is_turn_closed =
+            turn_end_ix < entries.len() || matches!(thread.status(), ThreadStatus::Idle);
+        if is_turn_closed {
+            return None;
+        }
+
+        let mut tool_call_indices = Vec::new();
+        let mut tool_call_ids = Vec::new();
+        for (ix, entry) in entries
+            .iter()
+            .enumerate()
+            .take(turn_end_ix)
+            .skip(user_message_ix + 1)
+        {
+            let AgentThreadEntry::ToolCall(tool_call) = entry else {
+                continue;
+            };
+            if matches!(tool_call.status(), ToolCallStatus::Canceled)
+                && !tool_call_has_visible_content(tool_call, cx)
+            {
+                continue;
+            }
+            if self.is_tool_call_hidden(tool_call, cx) {
+                continue;
+            }
+            tool_call_indices.push(ix);
+            tool_call_ids.push(tool_call.id.clone());
+        }
+
+        if tool_call_indices.len() < 2 {
+            return None;
+        }
+
+        let state = self.entry_view_state.read(cx);
+        let show_all = state.is_live_tool_call_show_all(user_message_ix);
+        let manual_index =
+            state
+                .live_tool_call_selection(user_message_ix)
+                .and_then(|selected_id| {
+                    tool_call_ids
+                        .iter()
+                        .position(|candidate| candidate == selected_id)
+                });
+        let selected_index = manual_index.unwrap_or(tool_call_indices.len() - 1);
+        let manual_selection =
+            manual_index.is_some_and(|index| index + 1 < tool_call_indices.len());
+
+        Some(LiveTurnToolProcess {
+            user_message_ix,
+            turn_end_ix,
+            first_tool_ix: tool_call_indices[0],
+            tool_call_indices,
+            tool_call_ids,
+            selected_index,
+            show_all,
+            manual_selection,
+        })
+    }
+
+    fn remeasure_live_thinking_turn(&self, cx: &App) {
+        if AgentSettings::get_global(cx).thinking_display != ThinkingBlockDisplay::AlwaysCollapsed {
+            return;
+        }
+        let thread = self.thread.read(cx);
+        let entries = thread.entries();
+        if matches!(thread.status(), ThreadStatus::Idle) {
+            return;
+        }
+        let Some(user_message_ix) = entries
+            .iter()
+            .rposition(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+        else {
+            return;
+        };
+        if entries[user_message_ix + 1..]
+            .iter()
+            .any(|entry| assistant_message_has_visible_thought(entry, cx))
+        {
+            self.list_state
+                .remeasure_items(user_message_ix..entries.len());
+        }
+    }
+
+    fn live_turn_thinking_group(
+        &self,
+        entry_ix: usize,
+        cx: &Context<Self>,
+    ) -> Option<LiveTurnThinkingGroup> {
+        if AgentSettings::get_global(cx).thinking_display != ThinkingBlockDisplay::AlwaysCollapsed {
+            return None;
+        }
+
+        let thread = self.thread.read(cx);
+        let entries = thread.entries();
+        let (user_message_ix, turn_end_ix) = open_turn_bounds(entries, entry_ix, &thread.status())?;
+
+        let mut thought_blocks = Vec::new();
+        for (ix, entry) in entries
+            .iter()
+            .enumerate()
+            .take(turn_end_ix)
+            .skip(user_message_ix + 1)
+        {
+            let AgentThreadEntry::AssistantMessage(message) = entry else {
+                continue;
+            };
+            for (chunk_ix, chunk) in message.chunks.iter().enumerate() {
+                if let AssistantMessageChunk::Thought { block, .. } = chunk
+                    && block.visible_content(cx)
+                {
+                    thought_blocks.push((ix, chunk_ix));
+                }
+            }
+        }
+
+        if thought_blocks.len() < 2 {
+            return None;
+        }
+
+        let expanded = self
+            .entry_view_state
+            .read(cx)
+            .is_live_thinking_expanded(user_message_ix);
+        Some(LiveTurnThinkingGroup {
+            user_message_ix,
+            turn_end_ix,
+            first_entry_ix: thought_blocks.first()?.0,
+            thought_blocks,
+            expanded,
+        })
+    }
+
+    fn render_live_thinking_group(
+        &self,
+        group: &LiveTurnThinkingGroup,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let thought_count = group.thought_blocks.len();
+        let expanded = group.expanded;
+        let chevron = if expanded {
+            IconName::ChevronUp
+        } else {
+            IconName::ChevronDown
+        };
+        let turn_key = group.user_message_ix;
+        let range_start = group.user_message_ix;
+        let range_end = group.turn_end_ix;
+
+        let header = h_flex()
+            .id(("live-thinking-header", turn_key))
+            .w_full()
+            .py_1()
+            .gap_1p5()
+            .justify_between()
+            .cursor_pointer()
+            .rounded_sm()
+            .hover(|style| style.bg(cx.theme().colors().element_hover.opacity(0.4)))
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::ToolThink)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(format!("Thinking · {thought_count}"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+            )
+            .child(
+                Icon::new(chevron)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .tooltip(Tooltip::text(if expanded {
+                "Collapse thoughts"
+            } else {
+                "Expand all thoughts in this turn"
+            }))
+            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                this.toggle_live_thinking_expansion(turn_key, range_start, range_end, window, cx);
+            }));
+        let header = self.render_message_context_menu(
+            group.first_entry_ix,
+            None,
+            header.into_any_element(),
+            cx,
+        );
+
+        let mut container = v_flex().w_full().gap_1().child(header);
+        if expanded {
+            let entries = self.thread.read(cx).entries();
+            let thoughts = group
+                .thought_blocks
+                .iter()
+                .filter_map(|&(entry_ix, chunk_ix)| {
+                    let AgentThreadEntry::AssistantMessage(message) = entries.get(entry_ix)? else {
+                        return None;
+                    };
+                    let AssistantMessageChunk::Thought { block, .. } =
+                        message.chunks.get(chunk_ix)?
+                    else {
+                        return None;
+                    };
+                    Some(self.render_message_content(entry_ix, chunk_ix, block, window, cx))
+                });
+            container = container.child(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .ml_1p5()
+                    .pl_3p5()
+                    .py_1()
+                    .border_l_1()
+                    .border_color(self.tool_card_border_color(cx))
+                    .children(thoughts),
+            );
+        }
+
+        container.into_any_element()
+    }
+
+    fn toggle_live_thinking_expansion(
+        &mut self,
+        turn_key: usize,
+        range_start: usize,
+        range_end: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.entry_view_state.update(cx, |state, _cx| {
+            state.toggle_live_thinking_expansion(turn_key);
+        });
+        self.list_state.remeasure_items(range_start..range_end);
+        self.refresh_thread_search(window, cx);
+        cx.notify();
+    }
+    fn render_tool_call_entry(
+        &self,
+        entry_ix: usize,
+        tool_call: &ToolCall,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        // A canceled tool call that produced visible output is still worth
+        // showing, but one that was canceled before producing anything just
+        // renders as a useless "Canceled" card — hide those entirely.
+        if matches!(tool_call.status(), ToolCallStatus::Canceled)
+            && !tool_call_has_visible_content(tool_call, cx)
+        {
+            return Empty.into_any();
+        }
+
+        if self.is_tool_call_hidden(tool_call, cx) {
+            return Empty.into_any();
+        }
+
+        let tool_call = self.render_any_tool_call(
+            self.thread.read(cx).session_id(),
+            entry_ix,
+            tool_call,
+            &self.focus_handle(cx),
+            ToolCallLayout::Standalone,
+            window,
+            cx,
+        );
+
+        if let Some(handle) = self
+            .entry_view_state
+            .read(cx)
+            .entry(entry_ix)
+            .and_then(|entry| entry.focus_handle(cx))
+        {
+            tool_call.track_focus(&handle).into_any()
+        } else {
+            tool_call.into_any()
+        }
+    }
+
+    fn render_live_tool_call_header(
+        &self,
+        live: &LiveTurnToolProcess,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let turn_key = live.user_message_ix;
+        let range_start = live.user_message_ix;
+        let range_end = live.turn_end_ix;
+        let total = live.tool_call_indices.len();
+        let label = if live.show_all {
+            format!("{total} tool calls")
+        } else {
+            format!("Tool {} / {total}", live.selected_index + 1)
+        };
+
+        let has_previous = live.selected_index > 0;
+        let previous_target =
+            has_previous.then(|| live.tool_call_ids[live.selected_index - 1].clone());
+        let mut previous_button =
+            IconButton::new(("live-tool-call-previous", turn_key), IconName::ChevronLeft)
+                .icon_size(IconSize::XSmall)
+                .icon_color(Color::Muted)
+                .style(ButtonStyle::Transparent)
+                .disabled(!has_previous)
+                .tooltip(Tooltip::text("Previous tool call"));
+        if let Some(target) = previous_target {
+            previous_button = previous_button.on_click(cx.listener(
+                move |this, _event: &ClickEvent, window, cx| {
+                    this.set_live_tool_call_selection(
+                        turn_key,
+                        range_start,
+                        range_end,
+                        Some(target.clone()),
+                        window,
+                        cx,
+                    );
+                },
+            ));
+        }
+
+        let has_next = live.selected_index + 1 < total;
+        let next_target = has_next.then(|| live.tool_call_ids[live.selected_index + 1].clone());
+        let next_is_latest = live.selected_index + 2 >= total;
+        let mut next_button =
+            IconButton::new(("live-tool-call-next", turn_key), IconName::ChevronRight)
+                .icon_size(IconSize::XSmall)
+                .icon_color(Color::Muted)
+                .style(ButtonStyle::Transparent)
+                .disabled(!has_next)
+                .tooltip(Tooltip::text("Next tool call"));
+        if let Some(target) = next_target {
+            next_button =
+                next_button.on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                    let selection = if next_is_latest {
+                        None
+                    } else {
+                        Some(target.clone())
+                    };
+                    this.set_live_tool_call_selection(
+                        turn_key,
+                        range_start,
+                        range_end,
+                        selection,
+                        window,
+                        cx,
+                    );
+                }));
+        }
+
+        let back_to_latest_button =
+            Button::new(("live-tool-call-latest", turn_key), "Back to latest")
+                .label_size(LabelSize::XSmall)
+                .style(ButtonStyle::Transparent)
+                .color(Color::Muted)
+                .tooltip(Tooltip::text("Show the latest tool call"))
+                .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                    this.set_live_tool_call_selection(
+                        turn_key,
+                        range_start,
+                        range_end,
+                        None,
+                        window,
+                        cx,
+                    );
+                }));
+
+        let view_all_button = Button::new(
+            ("live-tool-call-view-all", turn_key),
+            if live.show_all {
+                "Carousel"
+            } else {
+                "View all"
+            },
+        )
+        .label_size(LabelSize::XSmall)
+        .style(ButtonStyle::Transparent)
+        .color(Color::Muted)
+        .tooltip(Tooltip::text(if live.show_all {
+            "Show one tool call at a time"
+        } else {
+            "Show every tool call as a card"
+        }))
+        .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+            this.toggle_live_tool_call_show_all(turn_key, range_start, range_end, window, cx);
+        }));
+
+        h_flex()
+            .w_full()
+            .px_5()
+            .py_1()
+            .gap_2()
+            .justify_between()
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::ToolHammer)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(label)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_0p5()
+                    .when(!live.show_all, |this| {
+                        this.child(previous_button).child(next_button)
+                    })
+                    .when(live.manual_selection, |this| {
+                        this.child(back_to_latest_button)
+                    })
+                    .child(view_all_button),
+            )
+            .into_any_element()
+    }
+
+    fn render_live_tool_call_anchor(
+        &self,
+        live: &LiveTurnToolProcess,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let thread = self.thread.read(cx);
+        let entries = thread.entries();
+        let Some(AgentThreadEntry::ToolCall(anchor_tool_call)) = entries.get(live.first_tool_ix)
+        else {
+            return Empty.into_any();
+        };
+
+        let selected_tool_ix = live.selected_tool_ix();
+        let card_tool_ix = if live.show_all {
+            live.first_tool_ix
+        } else {
+            selected_tool_ix
+        };
+        let card = match entries.get(card_tool_ix) {
+            Some(AgentThreadEntry::ToolCall(tool_call)) => {
+                self.render_tool_call_entry(card_tool_ix, tool_call, window, cx)
+            }
+            _ => Empty.into_any(),
+        };
+        let pinned_anchor_card = (!live.show_all
+            && selected_tool_ix != live.first_tool_ix
+            && tool_call_is_pinned_in_live_view(anchor_tool_call))
+        .then(|| self.render_tool_call_entry(live.first_tool_ix, anchor_tool_call, window, cx));
+
+        let header = self.render_live_tool_call_header(live, cx);
+        let mut container = v_flex().w_full();
+        if let Some(pinned_anchor_card) = pinned_anchor_card {
+            container = container.child(pinned_anchor_card);
+        }
+        container.child(header).child(card).into_any_element()
+    }
+
+    fn set_live_tool_call_selection(
+        &mut self,
+        turn_key: usize,
+        range_start: usize,
+        range_end: usize,
+        selected_tool_id: Option<acp_v2::ToolCallId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.entry_view_state.update(cx, |state, _cx| {
+            state.set_live_tool_call_selection(turn_key, selected_tool_id);
+        });
+        self.list_state.remeasure_items(range_start..range_end);
+        self.refresh_thread_search(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_live_tool_call_show_all(
+        &mut self,
+        turn_key: usize,
+        range_start: usize,
+        range_end: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.entry_view_state.update(cx, |state, _cx| {
+            state.toggle_live_tool_call_show_all(turn_key);
+        });
+        self.list_state.remeasure_items(range_start..range_end);
+        self.refresh_thread_search(window, cx);
+        cx.notify();
+    }
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         let centered_container = move |content: AnyElement| {
@@ -8465,6 +9122,34 @@ impl ThreadView {
             }
         }
 
+        let live_tool_process = if matches!(entry, AgentThreadEntry::ToolCall(_)) {
+            self.live_turn_tool_process(entry_ix, cx)
+        } else {
+            None
+        };
+        if let Some(live) = &live_tool_process {
+            if entry_ix == live.first_tool_ix {
+                return self.render_live_tool_call_anchor(live, window, cx);
+            }
+            if !live.show_all {
+                if entry_ix == live.selected_tool_ix() {
+                    return Empty.into_any();
+                }
+                if let AgentThreadEntry::ToolCall(tool_call) = entry
+                    && tool_call_is_pinned_in_live_view(tool_call)
+                {
+                    return self.render_tool_call_entry(entry_ix, tool_call, window, cx);
+                }
+                return Empty.into_any();
+            }
+        }
+
+        let live_thinking_group = if matches!(entry, AgentThreadEntry::AssistantMessage(_)) {
+            self.live_turn_thinking_group(entry_ix, cx)
+        } else {
+            None
+        };
+
         let is_thread_bottom = entry_ix + 1 == total_entries;
         let is_indented = entry.is_indented();
         let is_first_indented = is_indented
@@ -8656,11 +9341,17 @@ impl ThreadView {
                 indented: _,
                 is_subagent_output: _,
             }) => {
-                let mut is_blank = true;
+                let live_thinking_section = live_thinking_group
+                    .as_ref()
+                    .filter(|group| group.first_entry_ix == entry_ix)
+                    .map(|group| self.render_live_thinking_group(group, window, cx));
+                let hide_live_thoughts = live_thinking_group.is_some();
+                let mut is_blank = live_thinking_section.is_none();
 
                 let message_body = v_flex()
                     .w_full()
                     .gap_3()
+                    .when_some(live_thinking_section, |this, section| this.child(section))
                     .children(chunks.iter().enumerate().filter_map(
                         |(chunk_ix, chunk)| match chunk {
                             AssistantMessageChunk::Message { block, .. } => {
@@ -8676,7 +9367,7 @@ impl ThreadView {
                                 })
                             }
                             AssistantMessageChunk::Thought { block, .. } => {
-                                if hide_answer_thoughts {
+                                if hide_answer_thoughts || hide_live_thoughts {
                                     return None;
                                 }
                                 let this_is_blank = !block.visible_content(cx);
@@ -8715,59 +9406,7 @@ impl ThreadView {
                 }
             }
             AgentThreadEntry::ToolCall(tool_call) => {
-                // A canceled tool call that produced visible output is still worth
-                // showing, but one that was canceled before producing anything just
-                // renders as a useless "Canceled" card — hide those entirely.
-                if matches!(tool_call.status(), ToolCallStatus::Canceled) {
-                    let has_visible_content =
-                        tool_call.content().iter().any(|content| match content {
-                            ToolCallContent::ContentBlock { block, .. } => {
-                                block.visible_content(cx)
-                            }
-                            ToolCallContent::Diff(_)
-                            | ToolCallContent::LegacyDiff { .. }
-                            | ToolCallContent::Terminal { .. } => true,
-                            ToolCallContent::DiffPatch { render, .. } => {
-                                !render.files.is_empty()
-                                    || render.fallback.as_ref().is_some_and(|markdown| {
-                                        !markdown.read(cx).source().is_empty()
-                                    })
-                            }
-                            ToolCallContent::SessionReference(_) => true,
-                            ToolCallContent::Text { markdown, .. }
-                            | ToolCallContent::Other { markdown, .. } => {
-                                !markdown.read(cx).source().is_empty()
-                            }
-                        });
-                    if !has_visible_content {
-                        return Empty.into_any();
-                    }
-                }
-
-                if self.is_tool_call_hidden(tool_call, cx) {
-                    return Empty.into_any();
-                }
-
-                let tool_call = self.render_any_tool_call(
-                    self.thread.read(cx).session_id(),
-                    entry_ix,
-                    tool_call,
-                    &self.focus_handle(cx),
-                    ToolCallLayout::Standalone,
-                    window,
-                    cx,
-                );
-
-                if let Some(handle) = self
-                    .entry_view_state
-                    .read(cx)
-                    .entry(entry_ix)
-                    .and_then(|entry| entry.focus_handle(cx))
-                {
-                    tool_call.track_focus(&handle).into_any()
-                } else {
-                    tool_call.into_any()
-                }
+                self.render_tool_call_entry(entry_ix, tool_call, window, cx)
             }
             AgentThreadEntry::Elicitation(elicitation_id) => {
                 let thread = self.thread.read(cx);

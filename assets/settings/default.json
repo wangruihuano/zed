@@ -1414,6 +1414,11 @@
     //
     // Default: true
     "fold_turn_process": true,
+    // Whether tool calls in an active turn are shown as a compact, single-card
+    // carousel instead of stacking every tool call vertically.
+    //
+    // Default: true
+    "live_tool_call_carousel": true,
     // Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
     // The command is sent to the shell as if typed, so it is interpreted by your
     // configured shell (including on Windows and remote/WSL projects).

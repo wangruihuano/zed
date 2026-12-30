@@ -397,6 +397,11 @@ pub struct AgentSettingsContent {
     ///
     /// Default: true
     pub fold_turn_process: Option<bool>,
+    /// Whether tool calls in an active turn are shown as a compact, single-card
+    /// carousel instead of stacking every tool call vertically.
+    ///
+    /// Default: true
+    pub live_tool_call_carousel: Option<bool>,
     /// Command to automatically run when Zed creates a Terminal Thread shell in the agent panel.
     /// The command is sent to the shell as if typed, so it is interpreted by your
     /// configured shell (including on Windows and remote/WSL projects).

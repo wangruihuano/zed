@@ -65,6 +65,9 @@ pub struct EntryViewState {
     user_toggled_thinking_blocks: HashSet<(usize, usize)>,
     expanded_compactions: HashSet<usize>,
     expanded_turn_processes: HashSet<usize>,
+    expanded_live_thinking_turns: HashSet<usize>,
+    live_tool_call_selection: HashMap<usize, acp_v2::ToolCallId>,
+    live_tool_call_show_all_turns: HashSet<usize>,
     expanded_tool_calls: HashSet<acp_v2::ToolCallId>,
     /// Subagent cards shown for an ACP parent's outgoing session messages.
     expanded_session_message_cards: HashSet<acp_v2::MessageId>,
@@ -90,6 +93,9 @@ impl EntryViewState {
             user_toggled_thinking_blocks: HashSet::default(),
             expanded_compactions: HashSet::default(),
             expanded_turn_processes: HashSet::default(),
+            expanded_live_thinking_turns: HashSet::default(),
+            live_tool_call_selection: HashMap::default(),
+            live_tool_call_show_all_turns: HashSet::default(),
             expanded_tool_calls: HashSet::default(),
             expanded_session_message_cards: HashSet::default(),
         }
@@ -141,6 +147,42 @@ impl EntryViewState {
     pub(crate) fn toggle_turn_process_expansion(&mut self, start_ix: usize) {
         if !self.expanded_turn_processes.remove(&start_ix) {
             self.expanded_turn_processes.insert(start_ix);
+        }
+    }
+
+    pub(crate) fn is_live_thinking_expanded(&self, turn_ix: usize) -> bool {
+        self.expanded_live_thinking_turns.contains(&turn_ix)
+    }
+
+    pub(crate) fn toggle_live_thinking_expansion(&mut self, turn_ix: usize) {
+        if !self.expanded_live_thinking_turns.remove(&turn_ix) {
+            self.expanded_live_thinking_turns.insert(turn_ix);
+        }
+    }
+
+    pub(crate) fn live_tool_call_selection(&self, turn_ix: usize) -> Option<&acp_v2::ToolCallId> {
+        self.live_tool_call_selection.get(&turn_ix)
+    }
+
+    pub(crate) fn set_live_tool_call_selection(
+        &mut self,
+        turn_ix: usize,
+        tool_call_id: Option<acp_v2::ToolCallId>,
+    ) {
+        if let Some(tool_call_id) = tool_call_id {
+            self.live_tool_call_selection.insert(turn_ix, tool_call_id);
+        } else {
+            self.live_tool_call_selection.remove(&turn_ix);
+        }
+    }
+
+    pub(crate) fn is_live_tool_call_show_all(&self, turn_ix: usize) -> bool {
+        self.live_tool_call_show_all_turns.contains(&turn_ix)
+    }
+
+    pub(crate) fn toggle_live_tool_call_show_all(&mut self, turn_ix: usize) {
+        if !self.live_tool_call_show_all_turns.remove(&turn_ix) {
+            self.live_tool_call_show_all_turns.insert(turn_ix);
         }
     }
 
@@ -634,6 +676,24 @@ impl EntryViewState {
             .collect();
         self.expanded_turn_processes = self
             .expanded_turn_processes
+            .iter()
+            .filter_map(|&entry_ix| reindex_after_removal(entry_ix, &range))
+            .collect();
+        self.expanded_live_thinking_turns = self
+            .expanded_live_thinking_turns
+            .iter()
+            .filter_map(|&entry_ix| reindex_after_removal(entry_ix, &range))
+            .collect();
+        self.live_tool_call_selection = self
+            .live_tool_call_selection
+            .iter()
+            .filter_map(|(&entry_ix, tool_call_id)| {
+                reindex_after_removal(entry_ix, &range)
+                    .map(|entry_ix| (entry_ix, tool_call_id.clone()))
+            })
+            .collect();
+        self.live_tool_call_show_all_turns = self
+            .live_tool_call_show_all_turns
             .iter()
             .filter_map(|&entry_ix| reindex_after_removal(entry_ix, &range))
             .collect();

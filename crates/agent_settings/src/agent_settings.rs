@@ -248,6 +248,7 @@ pub struct AgentSettings {
     pub expand_terminal_card: bool,
     pub tool_call_display: ToolCallDisplay,
     pub fold_turn_process: bool,
+    pub live_tool_call_carousel: bool,
     pub terminal_init_command: Option<String>,
     pub thinking_display: ThinkingBlockDisplay,
     pub cancel_generation_on_terminal_stop: bool,
@@ -839,6 +840,7 @@ impl Settings for AgentSettings {
             expand_terminal_card: agent.expand_terminal_card.unwrap(),
             tool_call_display: agent.tool_call_display.unwrap(),
             fold_turn_process: agent.fold_turn_process.unwrap(),
+            live_tool_call_carousel: agent.live_tool_call_carousel.unwrap(),
             terminal_init_command: agent
                 .terminal_init_command
                 .filter(|command| !command.trim().is_empty()),
