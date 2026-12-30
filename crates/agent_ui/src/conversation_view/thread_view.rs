@@ -8211,7 +8211,7 @@ impl ThreadView {
                 h_flex()
                     .id(("turn-navigation-mark", user_ix))
                     .group(group_name.clone())
-                    .w(px(28.))
+                    .w(px(19.))
                     .h(px(10.))
                     .items_center()
                     .cursor_pointer()
@@ -8223,7 +8223,7 @@ impl ThreadView {
                     }))
                     .child(
                         div()
-                            .w(px(if is_active { 20. } else { 12. }))
+                            .w(px(if is_active { 18. } else { 12. }))
                             .h(px(2.))
                             .rounded_full()
                             .bg(if is_active {
@@ -8231,7 +8231,7 @@ impl ThreadView {
                             } else {
                                 inactive_color
                             })
-                            .group_hover(group_name, move |style| style.w(px(20.)).bg(hover_color)),
+                            .group_hover(group_name, move |style| style.w(px(18.)).bg(hover_color)),
                     )
                     .into_any_element()
             })
@@ -8239,16 +8239,17 @@ impl ThreadView {
 
         Some(
             v_flex()
-                .w(px(40.))
+                .absolute()
+                .left(px(1.))
+                .top_0()
                 .h_full()
-                .flex_none()
+                .w(px(19.))
                 .items_start()
                 .justify_center()
-                .pl(px(12.))
                 .child(
                     v_flex()
                         .id(("turn-navigation", self.thread.entity_id()))
-                        .w(px(28.))
+                        .w_full()
                         .max_h(max_height)
                         .overflow_y_scroll()
                         .track_scroll(&self.turn_navigation_scroll_handle)
@@ -15748,19 +15749,21 @@ impl Render for ThreadView {
             .then(|| self.render_turn_navigation(cx))
             .flatten();
         let conversation_body = has_messages.then(|| {
-            h_flex()
+            v_flex()
+                .relative()
+                .flex_1()
                 .w_full()
                 .h_full()
-                .flex_1()
-                .when_some(turn_navigation, |this, navigation| this.child(navigation))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
+                        .w_full()
                         .h_full()
                         .child(self.render_entries(cx))
                         .vertical_scrollbar_for(&list_state, window, cx),
                 )
+                .when_some(turn_navigation, |this, navigation| this.child(navigation))
                 .into_any_element()
         });
 
