@@ -901,6 +901,8 @@ impl ToolCallLayout {
 struct TurnProcessGroup {
     start_ix: usize,
     answer_ix: usize,
+    process_end_ix: usize,
+    has_final_answer: bool,
     user_message_ix: usize,
     tool_call_count: usize,
     thought_count: usize,
@@ -5798,7 +5800,7 @@ impl ThreadView {
     pub(super) fn toggle_turn_process_expansion(
         &mut self,
         start_ix: usize,
-        answer_ix: usize,
+        process_end_ix: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5813,7 +5815,7 @@ impl ThreadView {
         self.entry_view_state.update(cx, |state, _cx| {
             state.toggle_turn_process_expansion(start_ix);
         });
-        self.list_state.remeasure_items(start_ix..answer_ix + 1);
+        self.list_state.remeasure_items(start_ix..process_end_ix);
         self.refresh_thread_search(window, cx);
         cx.notify();
     }
@@ -8884,7 +8886,22 @@ impl ThreadView {
             return None;
         }
 
-        let answer_ix = (turn_start..turn_end).rev().find(|&ix| {
+        let last_process_ix = (turn_start..turn_end).rev().find(|&ix| match &entries[ix] {
+            AgentThreadEntry::ToolCall(_) => true,
+            AgentThreadEntry::AssistantMessage(message) => {
+                message.chunks.iter().any(|chunk| match chunk {
+                    AssistantMessageChunk::Thought { .. } => true,
+                    AssistantMessageChunk::Message { block, .. } => block.visible_content(cx),
+                })
+            }
+            _ => false,
+        });
+
+        // A final answer is only a final answer if it is the last process entry
+        // in the turn. Interrupted turns often stop after a tool call (or after
+        // an intermediate message followed by tools), so their whole process
+        // should still fold into a single disclosure.
+        let final_answer_ix = last_process_ix.filter(|&ix| {
             matches!(
                 &entries[ix],
                 AgentThreadEntry::AssistantMessage(message)
@@ -8894,16 +8911,24 @@ impl ThreadView {
                             if block.visible_content(cx)
                     ))
             )
-        })?;
-
-        let answer_thought_count = match &entries[answer_ix] {
-            AgentThreadEntry::AssistantMessage(message) => message
-                .chunks
-                .iter()
-                .filter(|chunk| matches!(chunk, AssistantMessageChunk::Thought { .. }))
-                .count(),
-            _ => 0,
+        });
+        let has_final_answer = final_answer_ix.is_some();
+        let answer_ix = final_answer_ix.unwrap_or(turn_end);
+        let process_end_ix = if has_final_answer {
+            answer_ix + 1
+        } else {
+            turn_end
         };
+
+        let answer_thought_count =
+            final_answer_ix.map_or(0, |answer_ix| match &entries[answer_ix] {
+                AgentThreadEntry::AssistantMessage(message) => message
+                    .chunks
+                    .iter()
+                    .filter(|chunk| matches!(chunk, AssistantMessageChunk::Thought { .. }))
+                    .count(),
+                _ => 0,
+            });
 
         let mut start_ix = None;
         let mut entry_is_process_member = false;
@@ -8972,6 +8997,8 @@ impl ThreadView {
         Some(TurnProcessGroup {
             start_ix: start_ix?,
             answer_ix,
+            process_end_ix,
+            has_final_answer,
             user_message_ix,
             tool_call_count,
             thought_count,
@@ -8989,11 +9016,21 @@ impl ThreadView {
         let step_count = group.step_count();
         let duration = self.turn_durations.get(&group.user_message_ix).copied();
         let label = if let Some(duration) = duration {
-            format!("Worked for {}", duration_alt_display(duration))
+            if group.has_final_answer {
+                format!("Worked for {}", duration_alt_display(duration))
+            } else {
+                format!("Stopped after {}", duration_alt_display(duration))
+            }
+        } else if group.has_final_answer {
+            if step_count == 1 {
+                "Worked · 1 step".to_string()
+            } else {
+                format!("Worked · {step_count} steps")
+            }
         } else if step_count == 1 {
-            "Worked · 1 step".to_string()
+            "Stopped · 1 step".to_string()
         } else {
-            format!("Worked · {step_count} steps")
+            format!("Stopped · {step_count} steps")
         };
 
         let mut breakdown = Vec::new();
@@ -9040,13 +9077,18 @@ impl ThreadView {
         } else {
             "Click to expand"
         };
+        let status_prefix = if group.has_final_answer {
+            ""
+        } else {
+            "Stopped before a final answer. "
+        };
         let tooltip = if let Some(duration) = duration {
             format!(
-                "{breakdown} · {step_count} steps · {}. {action}.",
+                "{status_prefix}{breakdown} · {step_count} steps · {}. {action}.",
                 duration_alt_display(duration)
             )
         } else {
-            format!("{breakdown} · {step_count} steps. {action}.")
+            format!("{status_prefix}{breakdown} · {step_count} steps. {action}.")
         };
         let chevron = if expanded {
             IconName::ChevronUp
@@ -9054,7 +9096,7 @@ impl ThreadView {
             IconName::ChevronDown
         };
         let start_ix = group.start_ix;
-        let answer_ix = group.answer_ix;
+        let process_end_ix = group.process_end_ix;
 
         h_flex()
             .id(("turn-process-header", start_ix))
@@ -9090,7 +9132,7 @@ impl ThreadView {
             )
             .tooltip(Tooltip::text(tooltip))
             .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
-                this.toggle_turn_process_expansion(start_ix, answer_ix, window, cx);
+                this.toggle_turn_process_expansion(start_ix, process_end_ix, window, cx);
             }))
             .into_any_element()
     }
