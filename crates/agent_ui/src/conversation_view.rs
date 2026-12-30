@@ -12539,7 +12539,7 @@ pub(crate) mod tests {
     fn assert_thread_list_item_count_matches_entries(view: &ThreadView, cx: &App) {
         assert_eq!(
             view.list_state.item_count(),
-            view.thread.read(cx).entries().len() + usize::from(view.generating_indicator_in_list)
+            view.thread.read(cx).entries().len()
         );
     }
 
