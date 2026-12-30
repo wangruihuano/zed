@@ -8211,7 +8211,7 @@ impl ThreadView {
                 h_flex()
                     .id(("turn-navigation-mark", user_ix))
                     .group(group_name.clone())
-                    .w(px(19.))
+                    .w(px(16.))
                     .h(px(10.))
                     .items_center()
                     .cursor_pointer()
@@ -8223,7 +8223,7 @@ impl ThreadView {
                     }))
                     .child(
                         div()
-                            .w(px(if is_active { 18. } else { 12. }))
+                            .w(px(if is_active { 14. } else { 8. }))
                             .h(px(2.))
                             .rounded_full()
                             .bg(if is_active {
@@ -8231,7 +8231,7 @@ impl ThreadView {
                             } else {
                                 inactive_color
                             })
-                            .group_hover(group_name, move |style| style.w(px(18.)).bg(hover_color)),
+                            .group_hover(group_name, move |style| style.w(px(14.)).bg(hover_color)),
                     )
                     .into_any_element()
             })
@@ -8243,7 +8243,7 @@ impl ThreadView {
                 .left(px(1.))
                 .top_0()
                 .h_full()
-                .w(px(19.))
+                .w(px(16.))
                 .items_start()
                 .justify_center()
                 .child(
