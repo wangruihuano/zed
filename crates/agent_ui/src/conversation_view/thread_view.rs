@@ -8858,11 +8858,6 @@ impl ThreadView {
                 if let Some(entry) = entries.get(index) {
                     let rendered = this.render_entry(index, entries.len(), entry, window, cx);
                     centered_container(rendered.into_any_element()).into_any_element()
-                } else if this.generating_indicator_in_list {
-                    let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
-                        || this.has_pending_request_elicitation(cx);
-                    let rendered = this.render_generating(confirmation, cx);
-                    centered_container(rendered.into_any_element()).into_any_element()
                 } else {
                     Empty.into_any()
                 }
@@ -10398,25 +10393,37 @@ impl ThreadView {
         });
     }
 
-    /// Ensures the list item count includes (or excludes) an extra item for the generating indicator
     pub(crate) fn sync_generating_indicator(&mut self, cx: &App) {
         let thread = self.thread.read(cx);
-
-        let is_generating =
+        self.generating_indicator_in_list =
             matches!(thread.status(), ThreadStatus::Generating) && !thread.is_compacting();
-
-        if is_generating && !self.generating_indicator_in_list {
-            let entries_count = self.thread.read(cx).entries().len();
-            self.list_state.splice(entries_count..entries_count, 1);
-            self.generating_indicator_in_list = true;
-        } else if !is_generating && self.generating_indicator_in_list {
-            let entries_count = self.thread.read(cx).entries().len();
-            self.list_state.splice(entries_count..entries_count + 1, 0);
-            self.generating_indicator_in_list = false;
-        }
     }
 
-    fn render_generating(&self, confirmation: bool, cx: &App) -> impl IntoElement {
+    fn render_generating_indicator_slot(&self, window: &Window, cx: &App) -> AnyElement {
+        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let indicator_height = window.line_height() + px(16.);
+        let indicator = if self.generating_indicator_in_list {
+            let confirmation = self.thread.read(cx).is_waiting_for_confirmation()
+                || self.has_pending_request_elicitation(cx);
+            self.render_generating(confirmation, window, cx)
+                .into_any_element()
+        } else {
+            h_flex().w_full().h(indicator_height).into_any_element()
+        };
+
+        h_flex()
+            .w_full()
+            .justify_center()
+            .child(
+                div()
+                    .when_some(max_content_width, |this, max_w| this.max_w(max_w))
+                    .w_full()
+                    .child(indicator),
+            )
+            .into_any_element()
+    }
+
+    fn render_generating(&self, confirmation: bool, window: &Window, cx: &App) -> impl IntoElement {
         let show_stats = AgentSettings::get_global(cx).show_turn_stats;
         let elapsed_label = show_stats
             .then(|| {
@@ -10449,7 +10456,7 @@ impl ThreadView {
 
         h_flex()
             .id("generating-spinner")
-            .py_2()
+            .h(window.line_height() + px(16.))
             .px(rems_from_px(22_f32))
             .gap_2()
             .map(|this| {
@@ -15847,6 +15854,8 @@ impl Render for ThreadView {
                 .when_some(turn_navigation, |this, navigation| this.child(navigation))
                 .into_any_element()
         });
+        let generating_indicator =
+            has_messages.then(|| self.render_generating_indicator_slot(window, cx));
 
         let conversation = v_flex()
             .when(self.resumed_without_history, |this| {
@@ -16179,6 +16188,9 @@ impl Render for ThreadView {
                 |this, bar| this.child(bar),
             )
             .child(conversation)
+            .when_some(generating_indicator, |this, indicator| {
+                this.child(indicator)
+            })
             .children(self.render_multi_root_callout(cx))
             .children(self.render_activity_bar(window, cx))
             .when_some(
