@@ -777,6 +777,8 @@ pub struct ThreadView {
     pub message_queue: MessageQueue,
     pub turn_fields: TurnFields,
     turn_durations: HashMap<usize, Duration>,
+    active_turn_navigation_user_ix: Option<usize>,
+    turn_navigation_scroll_handle: ScrollHandle,
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
     pub is_loading_contents: bool,
     pub new_server_version_available: Option<SharedString>,
@@ -910,6 +912,69 @@ impl TurnProcessGroup {
     fn step_count(self) -> usize {
         self.tool_call_count + self.thought_count + self.message_count
     }
+}
+
+const TURN_NAVIGATION_PROMPT_PREVIEW_CHARS: usize = 96;
+const TURN_NAVIGATION_RESPONSE_PREVIEW_CHARS: usize = 240;
+
+#[derive(Debug)]
+struct TurnNavigationItem {
+    user_ix: usize,
+    prompt: String,
+    response: String,
+}
+
+fn compact_turn_navigation_preview(text: &str, max_chars: usize) -> String {
+    let compact = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("```"))
+        .map(|line| {
+            line.trim()
+                .trim_start_matches(|ch| ch == '#' || ch == '>')
+                .trim()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let compact = compact.replace('`', "").replace("**", "").replace("__", "");
+    let compact = compact.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= max_chars {
+        return compact;
+    }
+
+    let mut truncated = compact
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>();
+    truncated.push('…');
+    truncated
+}
+
+const TURN_NAVIGATION_FOLLOW_THRESHOLD: Pixels = px(24.);
+
+fn active_turn_navigation_user_ix(
+    list_state: &ListState,
+    entries: &[AgentThreadEntry],
+) -> Option<usize> {
+    let is_user_message =
+        |entry: &AgentThreadEntry| matches!(entry, AgentThreadEntry::UserMessage(_));
+    let latest_user_ix = entries.iter().rposition(is_user_message)?;
+    let viewport_height = list_state.viewport_bounds().size.height;
+    if viewport_height > px(0.) {
+        let max_offset = list_state.max_offset_for_scrollbar().y;
+        let current_offset = -list_state.scroll_px_offset_for_scrollbar().y;
+        if max_offset <= px(0.) || max_offset - current_offset <= TURN_NAVIGATION_FOLLOW_THRESHOLD {
+            return Some(latest_user_ix);
+        }
+    }
+
+    let top_ix = list_state
+        .logical_scroll_top()
+        .item_ix
+        .min(entries.len() - 1);
+    entries[..=top_ix]
+        .iter()
+        .rposition(is_user_message)
+        .or_else(|| entries.iter().position(is_user_message))
 }
 
 fn full_path_for_empty_project_path(file: &dyn language::File, cx: &App) -> Option<String> {
@@ -1423,6 +1488,8 @@ impl ThreadView {
             message_queue: MessageQueue::default(),
             turn_fields: TurnFields::default(),
             turn_durations: HashMap::default(),
+            active_turn_navigation_user_ix: None,
+            turn_navigation_scroll_handle: ScrollHandle::default(),
             discarded_partial_edits: HashSet::default(),
             is_loading_contents: false,
             new_server_version_available: None,
@@ -1477,6 +1544,32 @@ impl ThreadView {
                             thread.update(cx, |thread, _cx| {
                                 thread.set_ui_scroll_position(Some(scroll_top));
                             });
+                        }
+                        let entries = this.thread.read(cx).entries();
+                        let active_turn_user_ix =
+                            active_turn_navigation_user_ix(&list_state, entries);
+                        if this.active_turn_navigation_user_ix != active_turn_user_ix {
+                            this.active_turn_navigation_user_ix = active_turn_user_ix;
+                            if let Some(active_user_ix) = active_turn_user_ix {
+                                let turn_count = entries
+                                    .iter()
+                                    .filter(|entry| {
+                                        matches!(entry, AgentThreadEntry::UserMessage(_))
+                                    })
+                                    .count();
+                                if turn_count >= 2 {
+                                    let active_turn_index = entries[..=active_user_ix]
+                                        .iter()
+                                        .filter(|entry| {
+                                            matches!(entry, AgentThreadEntry::UserMessage(_))
+                                        })
+                                        .count()
+                                        .saturating_sub(1);
+                                    this.turn_navigation_scroll_handle
+                                        .scroll_to_item(active_turn_index);
+                                }
+                            }
+                            cx.notify();
                         }
                         this.schedule_save(cx);
                     });
@@ -7903,6 +7996,185 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
 }
 
 impl ThreadView {
+    fn turn_navigation_items(&self, cx: &Context<Self>) -> Vec<TurnNavigationItem> {
+        let entries = self.thread.read(cx).entries();
+        let mut items = Vec::new();
+
+        for (user_ix, entry) in entries.iter().enumerate() {
+            let AgentThreadEntry::UserMessage(user_message) = entry else {
+                continue;
+            };
+            let turn_end = entries[user_ix + 1..]
+                .iter()
+                .position(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+                .map(|offset| user_ix + 1 + offset)
+                .unwrap_or(entries.len());
+            let prompt = Self::submission_text_parts(user_message.content.source_blocks(), " ")
+                .collect::<Vec<_>>()
+                .join(" ");
+            let response = entries[user_ix + 1..turn_end]
+                .iter()
+                .rev()
+                .find_map(|entry| match entry {
+                    AgentThreadEntry::AssistantMessage(message) => {
+                        let text = message
+                            .chunks
+                            .iter()
+                            .filter_map(|chunk| match chunk {
+                                AssistantMessageChunk::Message { block, .. } => {
+                                    let text = block.to_markdown(cx);
+                                    (!text.trim().is_empty()).then_some(text)
+                                }
+                                AssistantMessageChunk::Thought { .. } => None,
+                            })
+                            .join("\n\n");
+                        (!text.trim().is_empty()).then_some(text)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+
+            items.push(TurnNavigationItem {
+                user_ix,
+                prompt: compact_turn_navigation_preview(
+                    &prompt,
+                    TURN_NAVIGATION_PROMPT_PREVIEW_CHARS,
+                ),
+                response: compact_turn_navigation_preview(
+                    &response,
+                    TURN_NAVIGATION_RESPONSE_PREVIEW_CHARS,
+                ),
+            });
+        }
+
+        items
+    }
+
+    fn render_turn_navigation(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let items = self.turn_navigation_items(cx);
+        if items.len() < 2 {
+            return None;
+        }
+
+        let active_turn_user_ix = {
+            let entries = self.thread.read(cx).entries();
+            active_turn_navigation_user_ix(&self.list_state, entries)
+        };
+        let active_turn = items
+            .iter()
+            .position(|item| Some(item.user_ix) == active_turn_user_ix)
+            .unwrap_or(0);
+        let viewport_height = self.list_state.viewport_bounds().size.height;
+        let max_height = if viewport_height <= px(0.) {
+            px(420.)
+        } else if viewport_height < px(104.) {
+            px(48.)
+        } else {
+            (viewport_height - px(56.)).min(px(420.))
+        };
+
+        let active_color = cx.theme().colors().text;
+        let inactive_color = cx.theme().colors().text_muted.opacity(0.45);
+        let hover_color = cx.theme().colors().text;
+        let hover_background = cx.theme().colors().element_hover.opacity(0.55);
+
+        let marks = items
+            .into_iter()
+            .enumerate()
+            .map(|(turn_index, item)| {
+                let is_active = turn_index == active_turn;
+                let group_name = SharedString::from(format!(
+                    "turn-navigation-mark-{}-{turn_index}",
+                    self.thread.entity_id()
+                ));
+                let prompt = item.prompt;
+                let response = item.response;
+                let user_ix = item.user_ix;
+                let tooltip = Tooltip::element(move |_window, _cx| {
+                    let mut content = v_flex().w(px(300.)).gap_1().child(
+                        Label::new(format!("Turn {}", turn_index + 1))
+                            .size(LabelSize::XSmall)
+                            .weight(gpui::FontWeight::MEDIUM)
+                            .color(Color::Muted),
+                    );
+
+                    if !prompt.is_empty() {
+                        content = content.child(
+                            Label::new(prompt.clone())
+                                .size(LabelSize::Small)
+                                .line_clamp(1),
+                        );
+                    }
+                    if !response.is_empty() {
+                        content = content.child(
+                            Label::new(response.clone())
+                                .size(LabelSize::Small)
+                                .line_clamp(3)
+                                .color(Color::Muted),
+                        );
+                    }
+                    if prompt.is_empty() && response.is_empty() {
+                        content = content.child(
+                            Label::new("Jump to this turn")
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        );
+                    }
+
+                    content.into_any_element()
+                });
+
+                h_flex()
+                    .id(("turn-navigation-mark", user_ix))
+                    .group(group_name.clone())
+                    .w(px(28.))
+                    .h(px(10.))
+                    .items_center()
+                    .cursor_pointer()
+                    .rounded(px(4.))
+                    .hover(move |style| style.bg(hover_background))
+                    .tooltip(tooltip)
+                    .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                        this.scroll_to_entry(user_ix, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(if is_active { 20. } else { 12. }))
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(if is_active {
+                                active_color
+                            } else {
+                                inactive_color
+                            })
+                            .group_hover(group_name, move |style| style.w(px(20.)).bg(hover_color)),
+                    )
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+
+        Some(
+            v_flex()
+                .w(px(40.))
+                .h_full()
+                .flex_none()
+                .items_start()
+                .justify_center()
+                .pl(px(12.))
+                .child(
+                    v_flex()
+                        .id(("turn-navigation", self.thread.entity_id()))
+                        .w(px(28.))
+                        .max_h(max_height)
+                        .overflow_y_scroll()
+                        .track_scroll(&self.turn_navigation_scroll_handle)
+                        .py(px(6.))
+                        .children(marks),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         let centered_container = move |content: AnyElement| {
@@ -14852,6 +15124,26 @@ impl Render for ThreadView {
         let has_messages = self.has_visible_conversation(cx);
         let list_state = self.list_state.clone();
 
+        let turn_navigation = has_messages
+            .then(|| self.render_turn_navigation(cx))
+            .flatten();
+        let conversation_body = has_messages.then(|| {
+            h_flex()
+                .w_full()
+                .h_full()
+                .flex_1()
+                .when_some(turn_navigation, |this, navigation| this.child(navigation))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_entries(cx))
+                        .vertical_scrollbar_for(&list_state, window, cx),
+                )
+                .into_any_element()
+        });
+
         let conversation = v_flex()
             .when(self.history_unavailable, |this| {
                 this.child(
@@ -14865,16 +15157,8 @@ impl Render for ThreadView {
                         ),
                 )
             })
-            .map(|this| {
-                if has_messages {
-                    this.flex_1()
-                        .size_full()
-                        .child(self.render_entries(cx))
-                        .vertical_scrollbar_for(&list_state, window, cx)
-                        .into_any()
-                } else {
-                    this.into_any()
-                }
+            .when_some(conversation_body, |this, body| {
+                this.flex_1().size_full().child(body)
             });
 
         v_flex()
@@ -15649,6 +15933,26 @@ mod tests {
         assert_eq!(
             ThreadView::submission_text_parts(&content, "\n").collect::<String>(),
             "keyboard\nfile\nworkspace"
+        );
+    }
+
+    #[test]
+    fn turn_navigation_preview_collapses_whitespace_and_truncates_on_char_boundaries() {
+        assert_eq!(
+            compact_turn_navigation_preview("  hello\n\tworld  ", 32),
+            "hello world"
+        );
+        assert_eq!(
+            compact_turn_navigation_preview("一二三四五六", 4),
+            "一二三…"
+        );
+        assert_eq!(
+            compact_turn_navigation_preview("```rust\nfn main() {}\n```", 64),
+            "fn main() {}"
+        );
+        assert_eq!(
+            compact_turn_navigation_preview("### 用 `voice_anomaly.log` 和 **call_id**", 64),
+            "用 voice_anomaly.log 和 call_id"
         );
     }
 
