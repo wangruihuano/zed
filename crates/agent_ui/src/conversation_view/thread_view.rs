@@ -970,6 +970,8 @@ struct LiveTurnToolProcess {
     selected_index: usize,
     show_all: bool,
     manual_selection: bool,
+    failed_tool_count: usize,
+    last_failed_selection_index: Option<usize>,
 }
 
 impl LiveTurnToolProcess {
@@ -1032,8 +1034,6 @@ fn tool_call_is_pinned_in_live_view(tool_call: &ToolCall) -> bool {
                 | ToolCallStatus::WaitingForConfirmation
                 | ToolCallStatus::InProgress
                 | ToolCallStatus::Paused
-                | ToolCallStatus::Failed
-                | ToolCallStatus::Rejected
         )
 }
 const TURN_NAVIGATION_FOLLOW_THRESHOLD: Pixels = px(24.);
@@ -8313,6 +8313,8 @@ impl ThreadView {
 
         let mut tool_call_indices = Vec::new();
         let mut tool_call_ids = Vec::new();
+        let mut failed_tool_count = 0;
+        let mut last_failed_selection_index = None;
         for (ix, entry) in entries
             .iter()
             .enumerate()
@@ -8329,6 +8331,13 @@ impl ThreadView {
             }
             if self.is_tool_call_hidden(tool_call, cx) {
                 continue;
+            }
+            if matches!(
+                tool_call.status(),
+                ToolCallStatus::Failed | ToolCallStatus::Rejected
+            ) {
+                failed_tool_count += 1;
+                last_failed_selection_index = Some(tool_call_indices.len());
             }
             tool_call_indices.push(ix);
             tool_call_ids.push(tool_call.id.clone());
@@ -8361,6 +8370,8 @@ impl ThreadView {
             selected_index,
             show_all,
             manual_selection,
+            failed_tool_count,
+            last_failed_selection_index,
         })
     }
 
@@ -8673,6 +8684,32 @@ impl ThreadView {
                     );
                 }));
 
+        let failed_button = live.last_failed_selection_index.map(|failed_index| {
+            let selection = if failed_index + 1 == total {
+                None
+            } else {
+                Some(live.tool_call_ids[failed_index].clone())
+            };
+            Button::new(
+                ("live-tool-call-failed", turn_key),
+                format!("{} failed", live.failed_tool_count),
+            )
+            .label_size(LabelSize::XSmall)
+            .style(ButtonStyle::Transparent)
+            .color(Color::Error)
+            .tooltip(Tooltip::text("Show the latest failed tool call"))
+            .on_click(cx.listener(move |this, _event: &ClickEvent, window, cx| {
+                this.set_live_tool_call_selection(
+                    turn_key,
+                    range_start,
+                    range_end,
+                    selection.clone(),
+                    window,
+                    cx,
+                );
+            }))
+        });
+
         let view_all_button = Button::new(
             ("live-tool-call-view-all", turn_key),
             if live.show_all {
@@ -8721,7 +8758,9 @@ impl ThreadView {
                     .flex_none()
                     .gap_0p5()
                     .when(!live.show_all, |this| {
-                        this.child(previous_button).child(next_button)
+                        this.child(previous_button)
+                            .child(next_button)
+                            .when_some(failed_button, |this, button| this.child(button))
                     })
                     .when(live.manual_selection, |this| {
                         this.child(back_to_latest_button)
@@ -8762,11 +8801,11 @@ impl ThreadView {
         .then(|| self.render_tool_call_entry(live.first_tool_ix, anchor_tool_call, window, cx));
 
         let header = self.render_live_tool_call_header(live, cx);
-        let mut container = v_flex().w_full();
+        let mut container = v_flex().w_full().child(header).child(card);
         if let Some(pinned_anchor_card) = pinned_anchor_card {
             container = container.child(pinned_anchor_card);
         }
-        container.child(header).child(card).into_any_element()
+        container.into_any_element()
     }
 
     fn set_live_tool_call_selection(
